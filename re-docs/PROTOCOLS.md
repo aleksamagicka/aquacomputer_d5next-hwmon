@@ -448,7 +448,8 @@ Here is what it's currently known to contain:
 
 `0x0c70:0xf0bd`
 
-The Poweradjust 3 exposes a temperature sensor.
+The Poweradjust 3 exposes two temperature sensors, a flow sensor and one fan, which can be controlled.
+All values are little endian and the reports do not contain a checksum.
 
 ### Sensor report
 
@@ -456,7 +457,29 @@ Here is what it's currently known to contain:
 
 | What            | Where/starts at (offset) |
 | --------------- | ------------------------ |
+| Fan IC temp     | 0x1                      |
 | External sensor | 0x3                      |
+| Fan current     | 0x5                      |
+| Fan voltage     | 0x7                      |
+| Flow sensor     | 0x9                      |
+| Fan speed (RPM) | 0xb                      |
+| Fan power *[1 byte, 0-255]* | 0xd          |
+
+### Control report
+
+Its ID is `0x04` and its length is `0x2e`. It can be read and written as a feature report. The device leaves out the last
+byte when it is read. Here is what it's currently known to contain:
+
+| What                               | Where/starts at (offset) |
+| ---------------------------------- | ------------------------ |
+| Fan mode *[1 byte]*                | 0x1                      |
+| Manual fan power *[1 byte, 0-255]* | 0x2                      |
+
+Fan mode `0x01` is manual control. `0x0c` was seen on a device that was controlling the fan by temperature. The remaining
+bytes contain other settings and must be sent back unchanged.
+
+Changes apply immediately. The official software additionally sends feature report `0x01` (`01 02 00 00 00 00`) about four
+seconds after the last change, which presumably stores the settings permanently. The driver does not send it.
 
 
 ## Aquaero 5/6

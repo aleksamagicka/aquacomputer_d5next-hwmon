@@ -75,6 +75,7 @@ It also exposes pressure and flow speed readings.
 
 The Poweradjust 3 controller exposes an internal and an external temperature
 sensor. It also exposes RPM, voltage and current for one fan and a flow meter.
+The fan can be controlled directly.
 
 The High Flow USB exposes an internal and external temperature sensor and a flow meter.
 
@@ -94,7 +95,7 @@ Usage notes
 The devices communicate via HID reports. The driver is loaded automatically by
 the kernel and supports hotswapping.
 
-PWM control is available on D5 Next, Quadro, Octo and Aquaero.
+PWM control is available on D5 Next, Quadro, Octo, Aquaero and Poweradjust 3.
 Configuring fan curves is only available on the D5 Next, Quadro and Octo.
 The modes PID control and two point control are not implemented.
 
@@ -117,6 +118,18 @@ Possible pwm_enable values on Aquaero are:
 3      Fan curve mode
 4      Two point control mode
 ====== ==========================================================
+
+Possible pwm_enable values on Poweradjust 3 are:
+
+====== ==========================================================
+0      Set fan to 100%
+1      Direct PWM mode (applies value in corresponding PWM entry)
+2      Controlled by the device, using its stored settings
+====== ==========================================================
+
+Writing to pwm1 of the Poweradjust 3 also enables direct PWM mode. Changes are not
+stored permanently. Returning to mode 2 is only possible if the device was in it
+since the driver was loaded, otherwise the write fails with ENODATA.
 
 Sysfs entries
 -------------
