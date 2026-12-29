@@ -121,6 +121,7 @@ static u8 aquastreamxt_secondary_ctrl_report[] = {
 #define AQUASTREAMXT_CTRL_REPORT_ID	0x06
 
 #define POWERADJUST3_STATUS_REPORT_ID	0x03
+#define POWERADJUST3_CTRL_REPORT_ID	0x04
 
 #define HIGHFLOW_STATUS_REPORT_ID	0x02
 
@@ -397,6 +398,7 @@ static u16 aquastreamxt_ctrl_fan_offsets[] = { 0x8, 0x1b };
 #define POWERADJUST3_NUM_SENSORS	2
 #define POWERADJUST3_NUM_FLOW_SENSORS	1
 #define POWERADJUST3_SENSOR_REPORT_SIZE	0x32
+#define POWERADJUST3_CTRL_REPORT_SIZE	0x2e
 
 /* Sensor report offsets for the Poweradjust 3 */
 #define POWERADJUST3_SENSOR_START	0x01
@@ -404,6 +406,12 @@ static u16 aquastreamxt_ctrl_fan_offsets[] = { 0x8, 0x1b };
 #define POWERADJUST3_FAN_VOLTAGE_OFFSET	0x07
 #define POWERADJUST3_FLOW_SENSOR_OFFSET	0x09
 #define POWERADJUST3_FAN_SPEED_OFFSET	0x0b
+#define POWERADJUST3_FAN_PWM_OFFSET	0x0d
+
+/* Control report offsets for the Poweradjust 3 */
+#define POWERADJUST3_FAN_MODE_CTRL_OFFSET	0x01
+#define POWERADJUST3_FAN_MODE_CTRL_MANUAL	0x01
+static u16 poweradjust3_ctrl_fan_offsets[] = { 0x02 };
 
 /* Specs of the High Flow USB */
 #define HIGHFLOW_NUM_SENSORS		2
@@ -731,6 +739,7 @@ struct aqc_data {
 	int ctrl_report_delay;	/* Delay between two ctrl report operations, in ms */
 
 	int buffer_size;
+	int ctrl_report_size;	/* Same as buffer_size, unless set by the device */
 	/*
 	 * Used for writing reports (where supported) and reading
 	 * sensor reports on legacy devices
@@ -765,6 +774,11 @@ struct aqc_data {
 	u8 *fan_curve_hold_start_offsets;
 	u8 *fan_curve_fallback_power_offsets;
 
+	/* Poweradjust 3 only, for returning control of the fan to the device */
+	bool auto_ctrl_saved;
+	u8 auto_ctrl_mode;
+	u8 auto_ctrl_pwm;
+
 	/* For differentiating between Aquaero 5 and 6 */
 	enum aquaero_hw_kinds aquaero_hw_kind;
 	int aquaero_hw_version;
@@ -796,6 +810,7 @@ struct aqc_data {
 	u32 power_input[8];
 	u16 voltage_input[8];
 	u16 current_input[8];
+	u8 pwm_input;		/* Poweradjust 3 only */
 
 	/* Label values */
 	const char *const *temp_label;
@@ -885,8 +900,8 @@ static int aqc_get_ctrl_data(struct aqc_data *priv)
 	aqc_delay_ctrl_report(priv);
 
 	memset(priv->buffer, 0x00, priv->buffer_size);
-	ret = hid_hw_raw_request(priv->hdev, priv->ctrl_report_id, priv->buffer, priv->buffer_size,
-				 HID_FEATURE_REPORT, HID_REQ_GET_REPORT);
+	ret = hid_hw_raw_request(priv->hdev, priv->ctrl_report_id, priv->buffer,
+				 priv->ctrl_report_size, HID_FEATURE_REPORT, HID_REQ_GET_REPORT);
 	if (ret < 0)
 		ret = -ENODATA;
 
@@ -903,8 +918,8 @@ static int aqc_send_ctrl_data(struct aqc_data *priv)
 
 	aqc_delay_ctrl_report(priv);
 
-	/* Checksum is not needed for Aquaero and Aquastream XT */
-	if (priv->kind != aquaero && priv->kind != aquastreamxt) {
+	/* Checksum is not needed for Aquaero, Aquastream XT and Poweradjust 3 */
+	if (priv->kind != aquaero && priv->kind != aquastreamxt && priv->kind != poweradjust3) {
 		/* Init and xorout value for CRC-16/USB is 0xffff */
 		checksum =
 		    crc16(0xffff, priv->buffer + priv->checksum_start, priv->checksum_length);
@@ -915,9 +930,16 @@ static int aqc_send_ctrl_data(struct aqc_data *priv)
 	}
 
 	/* Send the patched up report back to the device */
-	ret = hid_hw_raw_request(priv->hdev, priv->ctrl_report_id, priv->buffer, priv->buffer_size,
-				 HID_FEATURE_REPORT, HID_REQ_SET_REPORT);
+	ret = hid_hw_raw_request(priv->hdev, priv->ctrl_report_id, priv->buffer,
+				 priv->ctrl_report_size, HID_FEATURE_REPORT, HID_REQ_SET_REPORT);
 	if (ret < 0)
+		goto record_access_and_ret;
+
+	/*
+	 * On the Poweradjust 3 the secondary report stores the settings permanently.
+	 * It's not set, to avoid wearing out the memory and overwriting user settings.
+	 */
+	if (!priv->secondary_ctrl_report)
 		goto record_access_and_ret;
 
 	/* The official software sends this report after every change, so do it here as well */
@@ -1009,6 +1031,112 @@ static int aqc_set_ctrl_val(struct aqc_data *priv, int offset, long val, int typ
 	return aqc_set_ctrl_vals(priv, &offset, &val, &type, 1);
 }
 
+/*
+ * Expects the mutex to be locked. A short read must not be accepted here, as the
+ * missing settings would then be overwritten with zeroes when sending the report back.
+ */
+static int aqc_poweradjust3_get_ctrl_data(struct aqc_data *priv)
+{
+	int ret = aqc_get_ctrl_data(priv);
+
+	if (ret < 0)
+		return ret;
+
+	/* The device leaves out the last byte, which is unused */
+	if (ret < POWERADJUST3_CTRL_REPORT_SIZE - 1)
+		return -ENODATA;
+
+	return 0;
+}
+
+static int aqc_poweradjust3_read_pwm(struct aqc_data *priv, u32 attr, long *val)
+{
+	bool manual;
+	int ret;
+
+	mutex_lock(&priv->mutex);
+
+	ret = aqc_poweradjust3_get_ctrl_data(priv);
+	if (ret < 0)
+		goto unlock_and_return;
+
+	manual = priv->buffer[POWERADJUST3_FAN_MODE_CTRL_OFFSET] ==
+	    POWERADJUST3_FAN_MODE_CTRL_MANUAL;
+
+	if (attr == hwmon_pwm_enable)
+		*val = manual ? 1 : 2;
+	else	/* Show what the device is outputting when it's in control */
+		*val = manual ? priv->buffer[priv->fan_ctrl_offsets[0]] : priv->pwm_input;
+
+unlock_and_return:
+	mutex_unlock(&priv->mutex);
+	return ret;
+}
+
+/* Switches to manual mode. If pwm is negative, the current fan power is retained */
+static int aqc_poweradjust3_set_manual(struct aqc_data *priv, int pwm)
+{
+	u8 *mode, *power;
+	int ret;
+
+	mutex_lock(&priv->mutex);
+
+	ret = aqc_poweradjust3_get_ctrl_data(priv);
+	if (ret < 0)
+		goto unlock_and_return;
+
+	mode = priv->buffer + POWERADJUST3_FAN_MODE_CTRL_OFFSET;
+	power = priv->buffer + priv->fan_ctrl_offsets[0];
+
+	if (*mode != POWERADJUST3_FAN_MODE_CTRL_MANUAL) {
+		priv->auto_ctrl_mode = *mode;
+		priv->auto_ctrl_pwm = *power;
+		priv->auto_ctrl_saved = true;
+
+		*mode = POWERADJUST3_FAN_MODE_CTRL_MANUAL;
+		*power = priv->pwm_input;
+	}
+
+	if (pwm >= 0)
+		*power = pwm;
+
+	ret = aqc_send_ctrl_data(priv);
+
+unlock_and_return:
+	mutex_unlock(&priv->mutex);
+	return ret;
+}
+
+/* Returns control of the fan to the device, using the mode it was in previously */
+static int aqc_poweradjust3_set_auto(struct aqc_data *priv)
+{
+	int ret;
+
+	mutex_lock(&priv->mutex);
+
+	ret = aqc_poweradjust3_get_ctrl_data(priv);
+	if (ret < 0)
+		goto unlock_and_return;
+
+	/* Nothing to do if the device is already in control */
+	if (priv->buffer[POWERADJUST3_FAN_MODE_CTRL_OFFSET] != POWERADJUST3_FAN_MODE_CTRL_MANUAL)
+		goto unlock_and_return;
+
+	if (!priv->auto_ctrl_saved) {
+		ret = -ENODATA;
+		goto unlock_and_return;
+	}
+
+	priv->buffer[POWERADJUST3_FAN_MODE_CTRL_OFFSET] = priv->auto_ctrl_mode;
+	priv->buffer[priv->fan_ctrl_offsets[0]] = priv->auto_ctrl_pwm;
+
+	ret = aqc_send_ctrl_data(priv);
+
+unlock_and_return:
+	mutex_unlock(&priv->mutex);
+	return ret;
+}
+
 static umode_t aqc_is_visible(const void *data, enum hwmon_sensor_types type, u32 attr, int channel)
 {
 	const struct aqc_data *priv = data;
@@ -1059,6 +1187,15 @@ static umode_t aqc_is_visible(const void *data, enum hwmon_sensor_types type, u3
 				break;
 			case aquastreamxt:
 				switch (attr) {
+				case hwmon_pwm_input:
+					return 0644;
+				default:
+					break;
+				}
+				break;
+			case poweradjust3:
+				switch (attr) {
+				case hwmon_pwm_enable:
 				case hwmon_pwm_input:
 					return 0644;
 				default:
@@ -1298,6 +1435,8 @@ static int aqc_legacy_read(struct aqc_data *priv)
 		priv->current_input[0] = get_unaligned_le16(priv->buffer +
 							    POWERADJUST3_FAN_CURR_OFFSET);
 
+		priv->pwm_input = priv->buffer[POWERADJUST3_FAN_PWM_OFFSET];
+
 		/* Read flow speed */
 		sensor_value = get_unaligned_le16(priv->buffer + priv->flow_sensors_start_offset);
 		priv->speed_input[1] = DIV_ROUND_CLOSEST(sensor_value, 10);
@@ -1445,6 +1584,11 @@ static int aqc_read(struct device *dev, enum hwmon_sensor_types type, u32 attr,
 					break;
 				}
 				break;
+			case poweradjust3:
+				ret = aqc_poweradjust3_read_pwm(priv, attr, val);
+				if (ret < 0)
+					return ret;
+				break;
 			default:
 				ret = aqc_get_ctrl_val(priv, priv->fan_ctrl_offsets[channel],
 						       val, AQC_8);
@@ -1484,6 +1628,11 @@ static int aqc_read(struct device *dev, enum hwmon_sensor_types type, u32 attr,
 					if (ret < 0)
 						return ret;
 				}
+				break;
+			case poweradjust3:
+				ret = aqc_poweradjust3_read_pwm(priv, attr, val);
+				if (ret < 0)
+					return ret;
 				break;
 			default:
 				ret =
@@ -1737,6 +1886,29 @@ static int aqc_write(struct device *dev, enum hwmon_sensor_types type, u32 attr,
 				if (ret < 0)
 					return ret;
 				break;
+			case poweradjust3:
+				switch (val) {
+				case 0:
+					/* Set the fan to 100% as we don't control it anymore */
+					ret = aqc_poweradjust3_set_manual(priv, 255);
+					break;
+				case 1:
+					/* Refresh the current fan power, so it can be retained */
+					ret = aqc_legacy_read(priv);
+					if (ret < 0)
+						return ret;
+
+					ret = aqc_poweradjust3_set_manual(priv, -1);
+					break;
+				case 2:
+					ret = aqc_poweradjust3_set_auto(priv);
+					break;
+				default:
+					return -EINVAL;
+				}
+				if (ret < 0)
+					return ret;
+				break;
 			case d5next:
 				if (val < 0 || val > 3)
 					return -EINVAL;
@@ -1851,6 +2023,12 @@ static int aqc_write(struct device *dev, enum hwmon_sensor_types type, u32 attr,
 				}
 				ret = aqc_set_ctrl_vals(priv, ctrl_values_offsets, ctrl_values,
 							ctrl_values_types, 2);
+				if (ret < 0)
+					return ret;
+				break;
+			case poweradjust3:
+				/* This also enables manual speed control */
+				ret = aqc_poweradjust3_set_manual(priv, val);
 				if (ret < 0)
 					return ret;
 				break;
@@ -3207,12 +3385,14 @@ static int aqc_probe(struct hid_device *hdev, const struct hid_device_id *id)
 		priv->kind = poweradjust3;
 
 		priv->num_fans = POWERADJUST3_NUM_FANS;
+		priv->fan_ctrl_offsets = poweradjust3_ctrl_fan_offsets;
 
 		priv->num_temp_sensors = POWERADJUST3_NUM_SENSORS;
 		priv->temp_sensor_start_offset = POWERADJUST3_SENSOR_START;
 		priv->num_flow_sensors = POWERADJUST3_NUM_FLOW_SENSORS;
 		priv->flow_sensors_start_offset = POWERADJUST3_FLOW_SENSOR_OFFSET;
 		priv->buffer_size = POWERADJUST3_SENSOR_REPORT_SIZE;
+		priv->ctrl_report_size = POWERADJUST3_CTRL_REPORT_SIZE;
 
 		priv->temp_label = label_poweradjust3_temp_sensors;
 		priv->speed_label = label_poweradjust3_speeds;
@@ -3266,6 +3446,7 @@ static int aqc_probe(struct hid_device *hdev, const struct hid_device_id *id)
 		priv->firmware_version_offset = POWERADJUST3_FIRMWARE_VERSION;
 
 		priv->status_report_id = POWERADJUST3_STATUS_REPORT_ID;
+		priv->ctrl_report_id = POWERADJUST3_CTRL_REPORT_ID;
 		break;
 	case highflow:
 		priv->serial_number_start_offset = HIGHFLOW_SERIAL_START;
@@ -3316,6 +3497,9 @@ static int aqc_probe(struct hid_device *hdev, const struct hid_device_id *id)
 			break;
 		}
 	}
+
+	if (priv->ctrl_report_size == 0)
+		priv->ctrl_report_size = priv->buffer_size;
 
 	if (priv->buffer_size != 0) {
 		priv->checksum_start = 0x01;
